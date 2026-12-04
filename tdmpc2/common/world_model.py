@@ -26,7 +26,13 @@ class WorldModel(nn.Module):
 		self._dynamics = layers.mlp(cfg.latent_dim + cfg.action_dim + cfg.task_dim, 2*[cfg.mlp_dim], cfg.latent_dim, act=layers.SimNorm(cfg))
 		self._reward = layers.mlp(cfg.latent_dim + cfg.action_dim + cfg.task_dim, 2*[cfg.mlp_dim], max(cfg.num_bins, 1))
 		self._termination = layers.mlp(cfg.latent_dim + cfg.task_dim, 2*[cfg.mlp_dim], 1) if cfg.episodic else None
-		self._pi = layers.mlp(cfg.latent_dim + cfg.task_dim, 2*[cfg.mlp_dim], 2*cfg.action_dim)
+		if cfg.get('chunk', False):
+			assert not cfg.multitask, 'chunk=true is single-task only'
+			# Chunk actor: one Gaussian over H*A dims; chunk dynamics: z_0, a_{0:H} -> z_{1:H}
+			self._pi = layers.mlp(cfg.latent_dim + cfg.task_dim, 2*[cfg.mlp_dim], 2*cfg.horizon*cfg.action_dim)
+			self._dynamics_chunk = layers.mlp(cfg.latent_dim + cfg.horizon*cfg.action_dim + cfg.task_dim, 2*[cfg.mlp_dim], cfg.horizon*cfg.latent_dim, act=layers.SimNorm(cfg))
+		else:
+			self._pi = layers.mlp(cfg.latent_dim + cfg.task_dim, 2*[cfg.mlp_dim], 2*cfg.action_dim)
 		self._Qs = layers.Ensemble([layers.mlp(cfg.latent_dim + cfg.action_dim + cfg.task_dim, 2*[cfg.mlp_dim], max(cfg.num_bins, 1), dropout=cfg.dropout).apply(init.weight_init) for _ in range(cfg.num_q)])
 		self.apply(init.weight_init)
 		init.zero_([self._reward[-1].weight, self._Qs.params["2", "weight"]])
@@ -122,6 +128,17 @@ class WorldModel(nn.Module):
 		z = torch.cat([z, a], dim=-1)
 		return self._dynamics(z)
 
+	def next_chunk(self, z, a_chunk, task):
+		"""
+		Predicts the next H latent states in one call (chunk dynamics).
+		z: [..., L], a_chunk: [..., H, A]  ->  [H, ..., L] (z_1..z_H).
+		"""
+		assert not self.cfg.multitask
+		a_flat = a_chunk.reshape(*a_chunk.shape[:-2], -1)
+		out = self._dynamics_chunk(torch.cat([z, a_flat], dim=-1))
+		out = out.view(*out.shape[:-1], self.cfg.horizon, self.cfg.latent_dim)
+		return out.movedim(-2, 0)
+
 	def reward(self, z, a, task):
 		"""
 		Predicts instantaneous (single-step) reward.
@@ -143,12 +160,43 @@ class WorldModel(nn.Module):
 		return torch.sigmoid(self._termination(z))
 		
 
+	def pi_chunk(self, z, task):
+		"""
+		Samples an action chunk from the chunk policy prior.
+		Same computation as `pi` over H*A dims (entropy over all H*A dims);
+		action and info["mean"] are reshaped to [..., H, A].
+		"""
+		assert not self.cfg.multitask
+		H, A = self.cfg.horizon, self.cfg.action_dim
+		mean, log_std = self._pi(z).chunk(2, dim=-1)
+		log_std = math.log_std(log_std, self.log_std_min, self.log_std_dif)
+		eps = torch.randn_like(mean)
+		log_prob = math.gaussian_logprob(eps, log_std)
+		size = eps.shape[-1]  # H*A
+		scaled_log_prob = log_prob * size
+		action = mean + eps * log_std.exp()
+		mean, action, log_prob = math.squash(mean, action, log_prob)
+		entropy_scale = scaled_log_prob / (log_prob + 1e-8)
+		shp = (*mean.shape[:-1], H, A)
+		info = TensorDict({
+			"mean": mean.view(shp),
+			"log_std": log_std,
+			"action_prob": 1.,
+			"entropy": -log_prob,
+			"scaled_entropy": -log_prob * entropy_scale,
+		})
+		return action.view(shp), info
+
 	def pi(self, z, task):
 		"""
 		Samples an action from the policy prior.
 		The policy prior is a Gaussian distribution with
 		mean and (log) std predicted by a neural network.
 		"""
+		if self.cfg.chunk:  # first action of the chunk
+			action, info = self.pi_chunk(z, task)
+			info["mean"] = info["mean"][..., 0, :]
+			return action[..., 0, :], info
 		if self.cfg.multitask:
 			z = self.task_emb(z, task)
 

@@ -26,7 +26,8 @@ class TDMPC2(torch.nn.Module):
 			{'params': self.model._termination.parameters() if self.cfg.episodic else []},
 			{'params': self.model._Qs.parameters()},
 			{'params': self.model._task_emb.parameters() if self.cfg.multitask else []
-			 }
+			 },
+			{'params': self.model._dynamics_chunk.parameters() if self.cfg.chunk else []},
 		], lr=self.cfg.lr, capturable=True)
 		self.pi_optim = torch.optim.Adam(self.model._pi.parameters(), lr=self.cfg.lr, eps=1e-5, capturable=True)
 		self.model.eval()
@@ -127,6 +128,19 @@ class TDMPC2(torch.nn.Module):
 		"""Estimate value of a trajectory starting at latent state z and executing given actions."""
 		G, discount = 0, 1
 		termination = torch.zeros(self.cfg.num_samples, 1, dtype=torch.float32, device=z.device)
+		if self.cfg.chunk:
+			# Chunk dynamics: z_1..z_H in one call; rewards at (z_0,a_0),...,(z_{H-1},a_{H-1})
+			z_pred = self.model.next_chunk(z, actions.permute(1, 0, 2), task)
+			for t in range(self.cfg.horizon):
+				z_t = z if t == 0 else z_pred[t-1]
+				reward = math.two_hot_inv(self.model.reward(z_t, actions[t], task), self.cfg)
+				G = G + discount * (1-termination) * reward
+				discount = discount * self.discount
+				if self.cfg.episodic:
+					termination = torch.clip(termination + (self.model.termination(z_pred[t], task) > 0.5).float(), max=1.)
+			z = z_pred[-1]
+			action, _ = self.model.pi(z, task)
+			return G + discount * (1-termination) * self.model.Q(z, action, task, return_type='avg')
 		for t in range(self.cfg.horizon):
 			reward = math.two_hot_inv(self.model.reward(z, actions[t], task), self.cfg)
 			z = self.model.next(z, actions[t], task)
@@ -154,7 +168,10 @@ class TDMPC2(torch.nn.Module):
 		"""
 		# Sample policy trajectories
 		z = self.model.encode(obs, task)
-		if self.cfg.num_pi_trajs > 0:
+		if self.cfg.num_pi_trajs > 0 and self.cfg.chunk:
+			pi_chunk, _ = self.model.pi_chunk(z.repeat(self.cfg.num_pi_trajs, 1), task)  # [n, H, A]
+			pi_actions = pi_chunk.permute(1, 0, 2).contiguous()                        # [H, n, A]
+		elif self.cfg.num_pi_trajs > 0:
 			pi_actions = torch.empty(self.cfg.horizon, self.cfg.num_pi_trajs, self.cfg.action_dim, device=self.device)
 			_z = z.repeat(self.cfg.num_pi_trajs, 1)
 			for t in range(self.cfg.horizon-1):
@@ -241,6 +258,55 @@ class TDMPC2(torch.nn.Module):
 		}
 		return info
 
+	def update_pi_chunk(self, zs, task):
+		"""
+		Chunk policy update (CMPO Eq. 8):
+		sum_{i=0}^{H-2} g^i R(z_i, a_i) + g^{H-1} Q(z_{H-1}, a_{H-1}),
+		with z_{1..} from the chunk dynamics. Start states: all H+1 detached latents `zs`.
+		"""
+		H, A, L = self.cfg.horizon, self.cfg.action_dim, self.cfg.latent_dim
+		T1, B = zs.shape[0], zs.shape[1]
+		z0 = zs.reshape(-1, L)                              # [N, L]
+		a, info = self.model.pi_chunk(z0, task)             # [N, H, A]
+		z_pred = self.model.next_chunk(z0, a, task)         # [H, N, L]
+		G, disc, z_k = 0, 1, z0
+		for k in range(H - 1):
+			G = G + disc * math.two_hot_inv(self.model.reward(z_k, a[:, k], task), self.cfg)
+			z_k = z_pred[k]
+			disc = disc * self.discount
+		G = G + disc * self.model.Q(z_k, a[:, H-1], task, return_type='avg', detach=True)
+		G = G.view(T1, B, 1)
+		scaled_entropy = info["scaled_entropy"].view(T1, B, 1)
+		self.scale.update(G[0])
+		G = self.scale(G)
+
+		rho = torch.pow(self.cfg.rho, torch.arange(T1, device=self.device))
+		pi_loss = (-(self.cfg.entropy_coef * scaled_entropy + G).mean(dim=(1,2)) * rho).mean()
+
+		agrad_info = {}
+		if self.cfg.diag and self.cfg.diag_agrad:
+			a_grad, = torch.autograd.grad(pi_loss, a, retain_graph=True)
+			a_grad_norm = a_grad.detach().norm(dim=-1).mean(0)  # [H]
+			for k in range(H):
+				agrad_info[f"pi_agrad_{k}"] = a_grad_norm[k]
+
+		pi_loss.backward()
+		pi_grad_norm = torch.nn.utils.clip_grad_norm_(self.model._pi.parameters(), self.cfg.grad_clip_norm)
+		self.pi_optim.step()
+		self.pi_optim.zero_grad(set_to_none=True)
+		# pi_loss also left gradients on _reward and _dynamics_chunk: drop them
+		self.optim.zero_grad(set_to_none=True)
+
+		info = {
+			"pi_loss": pi_loss,
+			"pi_grad_norm": pi_grad_norm,
+			"pi_entropy": info["entropy"],
+			"pi_scaled_entropy": info["scaled_entropy"],
+			"pi_scale": self.scale.value,
+		}
+		info.update(agrad_info)
+		return info
+
 	@torch.no_grad()
 	def _td_target(self, next_z, reward, terminated, task):
 		"""
@@ -277,6 +343,13 @@ class TDMPC2(torch.nn.Module):
 				diag_info["delta_q"] = delta_q
 				diag_info["delta_q_rel"] = delta_q / (q_buf.abs().mean() + 1e-6)
 				diag_info["q_buf_mean"] = q_buf.mean()
+			if self.cfg.diag and self.cfg.chunk:
+				_, info0 = self.model.pi_chunk(self.model.encode(obs[0], task), task)
+				_, info1 = self.model.pi_chunk(next_z[0], task)
+				mu0, mu1 = info0["mean"], info1["mean"]  # [B, H, A]
+				diag_info["first_diff"] = (mu0[:, 0] - mu1[:, 0]).abs().mean()
+				if self.cfg.horizon > 1:
+					diag_info["chunk_incons"] = (mu0[:, 1] - mu1[:, 0]).abs().mean()
 
 		# Prepare for update
 		self.model.train()
@@ -287,12 +360,20 @@ class TDMPC2(torch.nn.Module):
 		zs[0] = z
 		consistency_loss = 0
 		consistency_steps = []
-		for t, (_action, _next_z) in enumerate(zip(action.unbind(0), next_z.unbind(0))):
-			z = self.model.next(z, _action, task)
-			_consistency = F.mse_loss(z, _next_z)
-			consistency_steps.append(_consistency)
-			consistency_loss = consistency_loss + _consistency * self.cfg.rho**t
-			zs[t+1] = z
+		if self.cfg.chunk:
+			z_pred = self.model.next_chunk(z, action.permute(1, 0, 2), task)  # [H, B, L]
+			zs = torch.cat([z.unsqueeze(0), z_pred], dim=0)
+			for t in range(self.cfg.horizon):
+				_consistency = F.mse_loss(z_pred[t], next_z[t])
+				consistency_steps.append(_consistency)
+				consistency_loss = consistency_loss + _consistency * self.cfg.rho**t
+		else:
+			for t, (_action, _next_z) in enumerate(zip(action.unbind(0), next_z.unbind(0))):
+				z = self.model.next(z, _action, task)
+				_consistency = F.mse_loss(z, _next_z)
+				consistency_steps.append(_consistency)
+				consistency_loss = consistency_loss + _consistency * self.cfg.rho**t
+				zs[t+1] = z
 
 		# Predictions
 		_zs = zs[:-1]
@@ -329,7 +410,10 @@ class TDMPC2(torch.nn.Module):
 		self.optim.zero_grad(set_to_none=True)
 
 		# Update policy
-		pi_info = self.update_pi(zs.detach(), task)
+		if self.cfg.chunk:
+			pi_info = self.update_pi_chunk(zs.detach(), task)
+		else:
+			pi_info = self.update_pi(zs.detach(), task)
 
 		# Update target Q-functions
 		self.model.soft_update_target_Q()
