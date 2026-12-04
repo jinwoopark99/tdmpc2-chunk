@@ -340,13 +340,14 @@ class TDMPC2(torch.nn.Module):
 			if self.cfg.diag and self.cfg.horizon > 1:
 				zq = next_z[:-1]                 # z_{t+1}, t = 0..H-2
 				a_buf = action[1:]               # action actually executed at z_{t+1}
-				a_pi, _ = self.model.pi(zq, task)
+				a_pi, pi_info = self.model.pi(zq, task)
 				q_pi = math.two_hot_inv(self.model.Q(zq, a_pi, task, return_type='all'), self.cfg).mean(0)
 				q_buf = math.two_hot_inv(self.model.Q(zq, a_buf, task, return_type='all'), self.cfg).mean(0)
 				delta_q = (q_pi - q_buf).mean()
 				diag_info["delta_q"] = delta_q
 				diag_info["delta_q_rel"] = delta_q / (q_buf.abs().mean() + 1e-6)
 				diag_info["q_buf_mean"] = q_buf.mean()
+				diag_info["act_dist"] = (pi_info["mean"] - a_buf).abs().mean()  # prior mean vs executed action
 			if self.cfg.diag and self.cfg.chunk:
 				_, info0 = self.model.pi_chunk(self.model.encode(obs[0], task), task)
 				_, info1 = self.model.pi_chunk(next_z[0], task)
@@ -354,6 +355,10 @@ class TDMPC2(torch.nn.Module):
 				diag_info["first_diff"] = (mu0[:, 0] - mu1[:, 0]).abs().mean()
 				if self.cfg.horizon > 1:
 					diag_info["chunk_incons"] = (mu0[:, 1] - mu1[:, 0]).abs().mean()
+				for k in range(self.cfg.horizon):
+					diag_info[f"mu_abs_{k}"] = mu0[:, k].abs().mean()
+					if k > 0:
+						diag_info[f"slot_diff_{k}"] = (mu0[:, k] - mu1[:, k]).abs().mean()
 
 		# Prepare for update
 		self.model.train()
@@ -440,6 +445,31 @@ class TDMPC2(torch.nn.Module):
 		info.update(pi_info)
 		return {k: v.detach().mean() if isinstance(v, torch.Tensor) else torch.tensor(v) \
 			for k, v in info.items()}
+
+	@torch.no_grad()
+	def chunk_causality(self, obs, action, task=None):
+		"""
+		Sensitivity of the chunk dynamics outputs to each action slot (v2 spec 3.1).
+		obs: [H+1, B, ...], action: [H, B, A] (one buffer batch).
+		sens[j][k] = mean squared change of output z_{j+1} when action slot k is shuffled across the batch.
+		A causal model has sens[j][k] ~ 0 for k > j.
+		"""
+		assert self.cfg.chunk
+		was_training = self.model.training
+		self.model.eval()
+		H = self.cfg.horizon
+		z0 = self.model.encode(obs[0], task)
+		z_ref = self.model.next_chunk(z0, action.permute(1, 0, 2), task)  # [H, B, L]
+		out = {}
+		for k in range(H):
+			perm = torch.randperm(action.shape[1], device=action.device)
+			a = action.clone()
+			a[k] = a[k][perm]
+			z_k = self.model.next_chunk(z0, a.permute(1, 0, 2), task)
+			for j in range(H):
+				out[f"sens_{j}_{k}"] = (z_k[j] - z_ref[j]).pow(2).mean().item()
+		self.model.train(was_training)
+		return out
 
 	def update(self, buffer):
 		"""

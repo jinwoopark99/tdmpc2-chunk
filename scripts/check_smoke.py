@@ -25,7 +25,29 @@ RUNS = {  # exp_name -> (expects diag keys, expects chunk keys, horizon)
 	'smoke_chunk_h1': (True, True, 1),
 	'smoke_C': (True, True, H),
 	'smoke_D': (True, True, H),
+	'D_check': (True, True, H),   # v2 Stage A
 }
+V2_TRAIN = ['act_dist', 'act_dist_mean']
+V2_CHUNK_TRAIN = [f'mu_abs_{k}' for k in range(H)] + [f'slot_diff_{k}' for k in range(1, H)]
+V2_CHUNK_EVAL = [f'sens_{j}_{k}' for j in range(H) for k in range(H)]
+
+
+def stage_a_report(tr, ev, last=10):
+	"""Print the values v2 spec 3.5 asks to report."""
+	for r in ev:
+		if 'sens_0_0' not in r:
+			continue
+		print(f"    sens at eval step {r['step']} (row j = output z_(j+1), col k = shuffled action slot):")
+		for j in range(H):
+			print('      j=%d  ' % j + '  '.join(f"{r[f'sens_{j}_{k}']:.3e}" for k in range(H)))
+		ok = r['sens_0_0'] > max(r['sens_0_1'], r['sens_0_2'])
+		print(f"      sens_0_0 > sens_0_1, sens_0_2 : {ok}" + ('' if ok else '   <-- STOP condition (v2 3.1)'))
+	keys = ['chunk_incons', 'first_diff'] + V2_CHUNK_TRAIN + ['act_dist_mean', 'delta_q_rel_mean']
+	tail = tr[-last:]
+	vals = {k: sum(r[k] for r in tail if k in r) / max(1, sum(k in r for r in tail)) for k in keys}
+	print(f'    mean over last {len(tail)} episodes:')
+	for k in keys:
+		print(f'      {k:<18} {vals[k]:.4g}')
 
 
 def read(fp):
@@ -68,8 +90,12 @@ def main():
 			if chunk:
 				need_t += [k for k in CHUNK_KEYS if not (h == 1 and k == 'chunk_incons')
 						   and not (k.startswith('pi_agrad_') and int(k.split('_')[-1]) >= h)]
+			need_e = list(EVAL_KEYS)
+			if exp == 'D_check':
+				need_t += V2_TRAIN + V2_CHUNK_TRAIN
+				need_e += V2_CHUNK_EVAL
 			miss_t = [k for k in need_t if k not in tk]
-			miss_e = [k for k in EVAL_KEYS if k not in ek]
+			miss_e = [k for k in need_e if k not in ek]
 			print(f'    missing train keys: {miss_t if miss_t else "none"}')
 			print(f'    missing eval keys:  {miss_e if miss_e else "none"}')
 			if 'delta_q_rel_mean' in tk:
@@ -77,6 +103,8 @@ def main():
 				print(f"    last ep: delta_q_rel_mean={last['delta_q_rel_mean']:.3g} "
 					  f"verr_data_rel={last.get('verr_data_rel', float('nan')):.3g} "
 					  f"pi_gn max/mean={last['pi_grad_norm_max']:.3g}/{last['pi_grad_norm_mean']:.3g}")
+			if exp == 'D_check':
+				stage_a_report(tr, ev)
 
 
 if __name__ == '__main__':

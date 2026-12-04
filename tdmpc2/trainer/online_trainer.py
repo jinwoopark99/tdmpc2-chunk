@@ -8,7 +8,7 @@ from trainer.base import Trainer
 
 
 # Per-update metrics aggregated (mean / max) within each training episode
-AGG_KEYS = ('pi_grad_norm', 'grad_norm', 'delta_q', 'delta_q_rel')
+AGG_KEYS = ('pi_grad_norm', 'grad_norm', 'delta_q', 'delta_q_rel', 'act_dist')
 
 
 class OnlineTrainer(Trainer):
@@ -136,6 +136,10 @@ class OnlineTrainer(Trainer):
 			out.update(self._value_error_summary(stats, f'verr_{name}'))
 			out[f'v0_hat_{name}'] = float(np.mean([s['qhat'][0].item() for s in stats]))
 			out[f'G0_{name}'] = float(np.mean([s['G'][0].item() for s in stats]))
+		# Chunk-model causality check on one buffer batch (v2 spec 3.1)
+		if self.cfg.chunk and self.buffer.num_eps > 0:
+			obs, action, _, _, task = self.buffer.sample()
+			out.update(self.agent.chunk_causality(obs, action, task))
 		# Backward-compatible keys: the mode used for training (`cfg.mpc`)
 		main = 'plan' if self.cfg.mpc else 'prior'
 		out['episode_reward'] = out[f'episode_reward_{main}']
