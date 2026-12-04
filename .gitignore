@@ -1,0 +1,17 @@
+# 학습 결과물
+tdmpc2/logs/
+tdmpc2/outputs/
+tdmpc2/wandb/
+logs/
+outputs/
+wandb/
+*.pt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 기타
+.DS_Store
+*.key
