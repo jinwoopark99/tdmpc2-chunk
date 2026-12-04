@@ -39,6 +39,10 @@ class TDMPC2(torch.nn.Module):
 		print('Episode length:', cfg.episode_length)
 		print('Discount factor:', self.discount)
 		self._prev_mean = torch.nn.Buffer(torch.zeros(self.cfg.horizon, self.cfg.action_dim, device=self.device))
+		if cfg.compile and cfg.chunk and cfg.diag and cfg.diag_agrad:
+			# autograd.grad w.r.t. an intermediate tensor fails inside torch.compile (spec 5.5: disable this item only)
+			print('compile=true: disabling diag_agrad (pi_agrad_k not logged).')
+			self.cfg.diag_agrad = False
 		if cfg.compile:
 			print('Compiling update function with torch.compile...')
 			self._update = torch.compile(self._update, mode="reduce-overhead")
