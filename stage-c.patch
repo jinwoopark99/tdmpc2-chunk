@@ -1,0 +1,242 @@
+diff --git a/scripts/run.sh b/scripts/run.sh
+index 5ff73df..1d1c9a3 100755
+--- a/scripts/run.sh
++++ b/scripts/run.sh
+@@ -6,6 +6,9 @@
+ #   scripts/run.sh B_noplan    1 mpc=false chunk=false
+ #   scripts/run.sh C_chunk     1 mpc=false chunk=true
+ #   scripts/run.sh D_chunk_mpc 1 mpc=true  chunk=true
++#   scripts/run.sh D_avg       1 mpc=true  chunk=true td_target=avg       # stage C: TD target avg instead of min
++#   scripts/run.sh E_distill_c1 1 mpc=true chunk=true distill_coef=1.0    # stage C: tie the chunk to the MPPI plan
++#   scripts/run.sh A_tie_c1    1 mpc=true  chunk=false distill_coef=1.0   # stage C: tie the 1-step prior to the plan
+ # Env vars: STEPS (default 500000), EVAL_FREQ (25000), TASK (dog-trot), COMPILE (false),
+ #           REPO_IN_CONTAINER (default: /workspace/<repo path relative to $HOME>)
+ #           WANDB_ENTITY, WANDB_PROJECT: if both set, log to W&B (group = <task>-<exp_name>, run name = seed).
+diff --git a/tdmpc2/common/buffer.py b/tdmpc2/common/buffer.py
+index 4b16f6f..25790e9 100644
+--- a/tdmpc2/common/buffer.py
++++ b/tdmpc2/common/buffer.py
+@@ -90,12 +90,12 @@ class Buffer():
+ 		self._num_eps += 1
+ 		return self._num_eps
+ 
+-	def _prepare_batch(self, td):
++	def _prepare_batch(self, td, return_plan=False):
+ 		"""
+ 		Prepare a sampled batch for training (post-processing).
+ 		Expects `td` to be a TensorDict with batch size TxB.
+ 		"""
+-		td = td.select("obs", "action", "reward", "terminated", "task", strict=False).to(self._device, non_blocking=True)
++		td = td.select("obs", "action", "reward", "terminated", "task", "plan_mean", strict=False).to(self._device, non_blocking=True)
+ 		obs = td.get('obs').contiguous()
+ 		action = td.get('action')[1:].contiguous()
+ 		reward = td.get('reward')[1:].unsqueeze(-1).contiguous()
+@@ -107,9 +107,13 @@ class Buffer():
+ 		task = td.get('task', None)
+ 		if task is not None:
+ 			task = task[0].contiguous()
++		if return_plan:
++			# plan_mean[t]: MPPI plan mean [H, A] computed at obs[t] (stored with the action it produced)
++			plan_mean = td.get('plan_mean')[1:].contiguous()  # [H, B, H, A]
++			return obs, action, reward, terminated, task, plan_mean
+ 		return obs, action, reward, terminated, task
+ 
+-	def sample(self):
++	def sample(self, return_plan=False):
+ 		"""Sample a batch of subsequences from the buffer."""
+ 		td = self._buffer.sample().view(-1, self.cfg.horizon+1).permute(1, 0)
+-		return self._prepare_batch(td)
++		return self._prepare_batch(td, return_plan)
+diff --git a/tdmpc2/config.yaml b/tdmpc2/config.yaml
+index 1e3b5a9..10cd98b 100755
+--- a/tdmpc2/config.yaml
++++ b/tdmpc2/config.yaml
+@@ -83,7 +83,10 @@ diag_agrad: true  # pi_agrad_k (chunk only); set false if it breaks under compil
+ 
+ # chunk (new)
+ chunk: false
+-distill_coef: 0
++
++# stage C (new)
++td_target: min   # Q aggregation in the TD target: min (original) | avg
++distill_coef: 0  # >0: pull the prior mean toward the stored MPPI plan mean (requires mpc=true)
+ 
+ # convenience
+ work_dir: ???
+diff --git a/tdmpc2/tdmpc2.py b/tdmpc2/tdmpc2.py
+index 479859f..6f7b283 100755
+--- a/tdmpc2/tdmpc2.py
++++ b/tdmpc2/tdmpc2.py
+@@ -39,6 +39,8 @@ class TDMPC2(torch.nn.Module):
+ 		print('Episode length:', cfg.episode_length)
+ 		print('Discount factor:', self.discount)
+ 		self._prev_mean = torch.nn.Buffer(torch.zeros(self.cfg.horizon, self.cfg.action_dim, device=self.device))
++		assert cfg.td_target in ('min', 'avg'), f'invalid td_target: {cfg.td_target}'
++		assert not (cfg.distill_coef > 0 and not cfg.mpc), 'distill_coef > 0 requires mpc=true (no plan to distill)'
+ 		if cfg.compile and cfg.chunk and cfg.diag and cfg.diag_agrad:
+ 			# autograd.grad w.r.t. an intermediate tensor fails inside torch.compile (spec 5.5: disable this item only)
+ 			print('compile=true: disabling diag_agrad (pi_agrad_k not logged).')
+@@ -229,7 +231,26 @@ class TDMPC2(torch.nn.Module):
+ 		self._prev_mean.copy_(mean)
+ 		return a.clamp(-1, 1)
+ 
+-	def update_pi(self, zs, task):
++	def _distill_loss(self, mu, plan_mean, rho):
++		"""
++		Pull the prior mean toward the MPPI plan mean stored with each transition.
++		mu, plan_mean: [H, B, K, A] (K = chunk slots; K = 1 for the 1-step prior), for start states t = 0..H-1.
++		Mean squared error over the K*A dims, averaged over valid samples, rho-weighted over t.
++		Transitions without a plan (random seed steps) are NaN in the buffer and are masked out.
++		"""
++		valid = torch.isfinite(plan_mean).flatten(2).all(-1).float()   # [H, B]
++		err = mu - torch.nan_to_num(plan_mean, nan=0.0)
++		sq = err.pow(2).flatten(2).mean(-1) * valid                     # [H, B]
++		per_t = sq.sum(1) / valid.sum(1).clamp(min=1.)                  # [H]
++		loss = (per_t * rho[:per_t.shape[0]]).mean()
++		info = {"distill_loss": loss.detach(), "distill_valid": valid.mean()}
++		with torch.no_grad():
++			abs_k = (err.abs().mean(-1) * valid.unsqueeze(-1)).sum((0, 1)) / valid.sum().clamp(min=1.)  # [K]
++			for k in range(abs_k.shape[0]):
++				info[f"distill_abs_{k}"] = abs_k[k]
++		return loss, info
++
++	def update_pi(self, zs, task, plan_mean=None):
+ 		"""
+ 		Update policy using a sequence of latent states.
+ 
+@@ -248,6 +269,12 @@ class TDMPC2(torch.nn.Module):
+ 		# Loss is a weighted sum of Q-values
+ 		rho = torch.pow(self.cfg.rho, torch.arange(len(qs), device=self.device))
+ 		pi_loss = (-(self.cfg.entropy_coef * info["scaled_entropy"] + qs).mean(dim=(1,2)) * rho).mean()
++		distill_info = {}
++		if self.cfg.distill_coef > 0 and plan_mean is not None:
++			# 1-step prior: match the first action of the plan computed at the same state
++			mu = info["mean"][:-1].unsqueeze(2)                              # [H, B, 1, A]
++			distill_loss, distill_info = self._distill_loss(mu, plan_mean[:, :, :1], rho)
++			pi_loss = pi_loss + self.cfg.distill_coef * distill_loss
+ 		pi_loss.backward()
+ 		pi_grad_norm = torch.nn.utils.clip_grad_norm_(self.model._pi.parameters(), self.cfg.grad_clip_norm)
+ 		self.pi_optim.step()
+@@ -260,9 +287,10 @@ class TDMPC2(torch.nn.Module):
+ 			"pi_scaled_entropy": info["scaled_entropy"],
+ 			"pi_scale": self.scale.value,
+ 		}
++		info.update(distill_info)
+ 		return info
+ 
+-	def update_pi_chunk(self, zs, task):
++	def update_pi_chunk(self, zs, task, plan_mean=None):
+ 		"""
+ 		Chunk policy update (CMPO Eq. 8):
+ 		sum_{i=0}^{H-2} g^i R(z_i, a_i) + g^{H-1} Q(z_{H-1}, a_{H-1}),
+@@ -286,6 +314,12 @@ class TDMPC2(torch.nn.Module):
+ 
+ 		rho = torch.pow(self.cfg.rho, torch.arange(T1, device=self.device))
+ 		pi_loss = (-(self.cfg.entropy_coef * scaled_entropy + G).mean(dim=(1,2)) * rho).mean()
++		distill_info = {}
++		if self.cfg.distill_coef > 0 and plan_mean is not None:
++			# chunk prior: match the whole planned sequence (slot k <-> planned action for time t+k)
++			mu = info["mean"].view(T1, B, H, A)[:-1]                        # [H, B, H, A]
++			distill_loss, distill_info = self._distill_loss(mu, plan_mean, rho)
++			pi_loss = pi_loss + self.cfg.distill_coef * distill_loss
+ 
+ 		agrad_info = {}
+ 		if self.cfg.diag and self.cfg.diag_agrad:
+@@ -309,6 +343,7 @@ class TDMPC2(torch.nn.Module):
+ 			"pi_scale": self.scale.value,
+ 		}
+ 		info.update(agrad_info)
++		info.update(distill_info)
+ 		return info
+ 
+ 	@torch.no_grad()
+@@ -327,9 +362,9 @@ class TDMPC2(torch.nn.Module):
+ 		"""
+ 		action, _ = self.model.pi(next_z, task)
+ 		discount = self.discount[task].unsqueeze(-1) if self.cfg.multitask else self.discount
+-		return reward + discount * (1-terminated) * self.model.Q(next_z, action, task, return_type='min', target=True)
++		return reward + discount * (1-terminated) * self.model.Q(next_z, action, task, return_type=self.cfg.td_target, target=True)
+ 
+-	def _update(self, obs, action, reward, terminated, task=None):
++	def _update(self, obs, action, reward, terminated, task=None, plan_mean=None):
+ 		# Compute targets
+ 		with torch.no_grad():
+ 			next_z = self.model.encode(obs[1:], task)
+@@ -420,9 +455,9 @@ class TDMPC2(torch.nn.Module):
+ 
+ 		# Update policy
+ 		if self.cfg.chunk:
+-			pi_info = self.update_pi_chunk(zs.detach(), task)
++			pi_info = self.update_pi_chunk(zs.detach(), task, plan_mean)
+ 		else:
+-			pi_info = self.update_pi(zs.detach(), task)
++			pi_info = self.update_pi(zs.detach(), task, plan_mean)
+ 
+ 		# Update target Q-functions
+ 		self.model.soft_update_target_Q()
+@@ -481,8 +516,12 @@ class TDMPC2(torch.nn.Module):
+ 		Returns:
+ 			dict: Dictionary of training statistics.
+ 		"""
+-		obs, action, reward, terminated, task = buffer.sample()
+ 		kwargs = {}
++		if self.cfg.distill_coef > 0:
++			obs, action, reward, terminated, task, plan_mean = buffer.sample(return_plan=True)
++			kwargs["plan_mean"] = plan_mean
++		else:
++			obs, action, reward, terminated, task = buffer.sample()
+ 		if task is not None:
+ 			kwargs["task"] = task
+ 		torch.compiler.cudagraph_mark_step_begin()
+diff --git a/tdmpc2/trainer/online_trainer.py b/tdmpc2/trainer/online_trainer.py
+index bf878f9..14086fe 100755
+--- a/tdmpc2/trainer/online_trainer.py
++++ b/tdmpc2/trainer/online_trainer.py
+@@ -8,7 +8,7 @@ from trainer.base import Trainer
+ 
+ 
+ # Per-update metrics aggregated (mean / max) within each training episode
+-AGG_KEYS = ('pi_grad_norm', 'grad_norm', 'delta_q', 'delta_q_rel', 'act_dist')
++AGG_KEYS = ('pi_grad_norm', 'grad_norm', 'delta_q', 'delta_q_rel', 'act_dist', 'distill_loss')
+ 
+ 
+ class OnlineTrainer(Trainer):
+@@ -187,7 +187,7 @@ class OnlineTrainer(Trainer):
+ 			episode_length= np.nanmean(ep_lengths),
+ 		)
+ 
+-	def to_td(self, obs, action=None, reward=None, terminated=None):
++	def to_td(self, obs, action=None, reward=None, terminated=None, plan_mean=None):
+ 		"""Creates a TensorDict for a new episode."""
+ 		if isinstance(obs, dict):
+ 			obs = TensorDict(obs, batch_size=(), device='cpu')
+@@ -205,6 +205,11 @@ class OnlineTrainer(Trainer):
+ 			reward=reward.unsqueeze(0),
+ 			terminated=terminated.unsqueeze(0),
+ 		batch_size=(1,))
++		if self.cfg.distill_coef > 0:
++			# MPPI plan mean [H, A] that produced `action` (NaN when the action was not planned)
++			if plan_mean is None:
++				plan_mean = torch.full((self.cfg.horizon, self.cfg.action_dim), float('nan'))
++			td['plan_mean'] = plan_mean.float().cpu().unsqueeze(0)
+ 		return td
+ 
+ 	def train(self):
+@@ -247,12 +252,16 @@ class OnlineTrainer(Trainer):
+ 				self._tds = [self.to_td(obs)]
+ 
+ 			# Collect experience
++			plan_mean = None
+ 			if self._step > self.cfg.seed_steps:
+ 				action = self.agent.act(obs, t0=len(self._tds)==1)
++				if self.cfg.distill_coef > 0:
++					# `_plan` leaves its final mean [H, A] in `_prev_mean`; copy it before the next call
++					plan_mean = self.agent._prev_mean.detach().clone()
+ 			else:
+ 				action = self.env.rand_act()
+ 			obs, reward, done, info = self.env.step(action)
+-			self._tds.append(self.to_td(obs, action, reward, info['terminated']))
++			self._tds.append(self.to_td(obs, action, reward, info['terminated'], plan_mean))
+ 
+ 			# Update agent
+ 			if self._step >= self.cfg.seed_steps:
