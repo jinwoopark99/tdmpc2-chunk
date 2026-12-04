@@ -3,7 +3,12 @@ from time import time
 import numpy as np
 import torch
 from tensordict.tensordict import TensorDict
+from common import math
 from trainer.base import Trainer
+
+
+# Per-update metrics aggregated (mean / max) within each training episode
+AGG_KEYS = ('pi_grad_norm', 'grad_norm', 'delta_q', 'delta_q_rel')
 
 
 class OnlineTrainer(Trainer):
@@ -14,6 +19,7 @@ class OnlineTrainer(Trainer):
 		self._step = 0
 		self._ep_idx = 0
 		self._start_time = time()
+		self._agg_sum, self._agg_max, self._agg_cnt = {}, {}, {}
 
 	def common_metrics(self):
 		"""Return a dictionary of current metrics."""
@@ -25,8 +31,134 @@ class OnlineTrainer(Trainer):
 			steps_per_second=self._step / elapsed_time
 		)
 
+	# ------------------------------------------------------------------ diagnostics
+	def _aggregate(self, metrics):
+		"""Accumulate per-update metrics (out-of-place, safe with CUDA graphs)."""
+		for k in AGG_KEYS:
+			if k not in metrics:
+				continue
+			v = metrics[k].detach().float()
+			if k in self._agg_sum:
+				self._agg_sum[k] = self._agg_sum[k] + v
+				self._agg_max[k] = torch.maximum(self._agg_max[k], v)
+				self._agg_cnt[k] += 1
+			else:
+				self._agg_sum[k], self._agg_max[k], self._agg_cnt[k] = v.clone(), v.clone(), 1
+
+	def _flush_aggregate(self):
+		"""Return `{k}_mean`, `{k}_max` over the updates of the current episode and reset."""
+		out = {}
+		for k in self._agg_sum:
+			out[f'{k}_mean'] = (self._agg_sum[k] / self._agg_cnt[k]).item()
+			out[f'{k}_max'] = self._agg_max[k].item()
+		self._agg_sum, self._agg_max, self._agg_cnt = {}, {}, {}
+		return out
+
+	@torch.no_grad()
+	def _value_stats(self, obs, action, reward):
+		"""
+		Discounted Monte-Carlo return G_t of one episode and the critic estimate
+		q_hat_t = mean_ensemble Q(encode(obs_t), a_t), where a_t is the executed action.
+		obs: [>=T, obs_dim], action: [T, A], reward: [T].
+		"""
+		T = reward.shape[0]
+		gamma = float(self.agent.discount)
+		r = reward.detach().double().cpu().view(-1)
+		G = torch.zeros(T, dtype=torch.float64)
+		running = 0.
+		for t in reversed(range(T)):
+			running = r[t] + gamma * running
+			G[t] = running
+		t_idx = torch.arange(T, dtype=torch.float64)
+		valid = gamma ** (T - t_idx) <= self.cfg.diag_gamma_tol
+		device = self.agent.device
+		z = self.agent.model.encode(obs[:T].to(device), None)
+		q = self.agent.model.Q(z, action.to(device).float(), None, return_type='all')
+		qhat = math.two_hot_inv(q, self.cfg).mean(0).view(-1).double().cpu()
+		return dict(G=G, qhat=qhat, valid=valid)
+
+	@staticmethod
+	def _value_error_summary(stats, prefix):
+		"""Pool valid timesteps of a list of `_value_stats` outputs into value-error metrics."""
+		G = torch.cat([s['G'][s['valid']] for s in stats])
+		q = torch.cat([s['qhat'][s['valid']] for s in stats])
+		if G.numel() == 0:
+			return {}
+		diff = q - G
+		denom = G.abs().mean() + 1e-6
+		return {
+			f'{prefix}_signed': diff.mean().item(),
+			f'{prefix}_rel': (diff.mean() / denom).item(),
+			f'{prefix}_absrel': (diff.abs().mean() / denom).item(),
+			f'{prefix}_G_mean': G.mean().item(),
+			f'{prefix}_qhat_mean': q.mean().item(),
+		}
+
+	def _run_eval(self, use_mpc=None, collect=False, video=True):
+		"""Run `eval_episodes` evaluation episodes, optionally overriding `cfg.mpc`."""
+		ep_rewards, ep_successes, ep_lengths, stats = [], [], [], []
+		video = video and self.cfg.save_video
+		for i in range(self.cfg.eval_episodes):
+			obs, done, ep_reward, t = self.env.reset(), False, 0, 0
+			obs_l, act_l, rew_l = [obs], [], []
+			if video:
+				self.logger.video.init(self.env, enabled=(i==0))
+			while not done:
+				torch.compiler.cudagraph_mark_step_begin()
+				action = self.agent.act(obs, t0=t==0, eval_mode=True, use_mpc=use_mpc)
+				obs, reward, done, info = self.env.step(action)
+				ep_reward += reward
+				t += 1
+				if collect:
+					obs_l.append(obs)
+					act_l.append(action)
+					rew_l.append(float(reward))
+				if video:
+					self.logger.video.record(self.env)
+			ep_rewards.append(ep_reward)
+			ep_successes.append(info['success'])
+			ep_lengths.append(t)
+			if collect:
+				stats.append(self._value_stats(torch.stack(obs_l), torch.stack(act_l), torch.tensor(rew_l)))
+			if video:
+				self.logger.video.save(self._step)
+		return ep_rewards, ep_successes, ep_lengths, stats
+
+	def _eval_diag(self):
+		"""Evaluate both with the planner (`_plan`) and with the policy prior alone (`_prior`)."""
+		out = {}
+		for name, use_mpc in (('plan', True), ('prior', False)):
+			ep_rewards, ep_successes, ep_lengths, stats = self._run_eval(
+				use_mpc=use_mpc, collect=True, video=(use_mpc == self.cfg.mpc))
+			out[f'episode_reward_{name}'] = np.nanmean(ep_rewards)
+			out[f'episode_success_{name}'] = np.nanmean(ep_successes)
+			out[f'episode_length_{name}'] = np.nanmean(ep_lengths)
+			out.update(self._value_error_summary(stats, f'verr_{name}'))
+			out[f'v0_hat_{name}'] = float(np.mean([s['qhat'][0].item() for s in stats]))
+			out[f'G0_{name}'] = float(np.mean([s['G'][0].item() for s in stats]))
+		# Backward-compatible keys: the mode used for training (`cfg.mpc`)
+		main = 'plan' if self.cfg.mpc else 'prior'
+		out['episode_reward'] = out[f'episode_reward_{main}']
+		out['episode_success'] = out[f'episode_success_{main}']
+		out['episode_length'] = out[f'episode_length_{main}']
+		return out
+
+	def _verr_data(self):
+		"""Value error w.r.t. the data-collecting policy, on the episode just finished."""
+		obs = torch.cat([td['obs'] for td in self._tds])
+		action = torch.cat([td['action'] for td in self._tds[1:]])
+		reward = torch.cat([td['reward'] for td in self._tds[1:]])
+		out = self._value_error_summary([self._value_stats(obs, action, reward)], 'verr_data')
+		if 'verr_data_G_mean' in out:
+			out['G_mean'] = out.pop('verr_data_G_mean')
+			out['qhat_mean'] = out.pop('verr_data_qhat_mean')
+		return out
+
+	# ------------------------------------------------------------------ original
 	def eval(self):
 		"""Evaluate a TD-MPC2 agent."""
+		if self.cfg.diag:
+			return self._eval_diag()
 		ep_rewards, ep_successes, ep_lengths = [], [], []
 		for i in range(self.cfg.eval_episodes):
 			obs, done, ep_reward, t = self.env.reset(), False, 0, 0
@@ -84,6 +216,8 @@ class OnlineTrainer(Trainer):
 				if eval_next:
 					eval_metrics = self.eval()
 					eval_metrics.update(self.common_metrics())
+					if self.cfg.diag:
+						eval_metrics['env_step'] = 2 * self._step  # DMControl action repeat 2
 					self.logger.log(eval_metrics, 'eval')
 					eval_next = False
 
@@ -97,6 +231,11 @@ class OnlineTrainer(Trainer):
 						episode_length=len(self._tds),
 						episode_terminated=info['terminated'])
 					train_metrics.update(self.common_metrics())
+					if self.cfg.diag:
+						train_metrics.update(self._flush_aggregate())
+						train_metrics['env_step'] = 2 * self._step  # DMControl action repeat 2
+						if self._step > self.cfg.seed_steps:
+							train_metrics.update(self._verr_data())
 					self.logger.log(train_metrics, 'train')
 					self._ep_idx = self.buffer.add(torch.cat(self._tds))
 
@@ -120,6 +259,8 @@ class OnlineTrainer(Trainer):
 					num_updates = 1
 				for _ in range(num_updates):
 					_train_metrics = self.agent.update(self.buffer)
+					if self.cfg.diag:
+						self._aggregate(_train_metrics)
 				train_metrics.update(_train_metrics)
 
 			self._step += 1

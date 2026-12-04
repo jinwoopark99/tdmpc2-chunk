@@ -95,7 +95,7 @@ class TDMPC2(torch.nn.Module):
 		return
 
 	@torch.no_grad()
-	def act(self, obs, t0=False, eval_mode=False, task=None):
+	def act(self, obs, t0=False, eval_mode=False, task=None, use_mpc=None):
 		"""
 		Select an action by planning in the latent space of the world model.
 
@@ -104,6 +104,7 @@ class TDMPC2(torch.nn.Module):
 			t0 (bool): Whether this is the first observation in the episode.
 			eval_mode (bool): Whether to use the mean of the action distribution.
 			task (int): Task index (only used for multi-task experiments).
+			use_mpc (bool): Override `cfg.mpc` (None: follow `cfg.mpc`).
 
 		Returns:
 			torch.Tensor: Action to take in the environment.
@@ -111,7 +112,9 @@ class TDMPC2(torch.nn.Module):
 		obs = obs.to(self.device, non_blocking=True).unsqueeze(0)
 		if task is not None:
 			task = torch.tensor([task], device=self.device)
-		if self.cfg.mpc:
+		if use_mpc is None:
+			use_mpc = self.cfg.mpc
+		if use_mpc:
 			return self.plan(obs, t0=t0, eval_mode=eval_mode, task=task).cpu()
 		z = self.model.encode(obs, task)
 		action, info = self.model.pi(z, task)
@@ -262,6 +265,19 @@ class TDMPC2(torch.nn.Module):
 			next_z = self.model.encode(obs[1:], task)
 			td_targets = self._td_target(next_z, reward, terminated, task)
 
+			# Diagnostics: prior-vs-buffer action value gap on buffer states (no effect on learning)
+			diag_info = {}
+			if self.cfg.diag and self.cfg.horizon > 1:
+				zq = next_z[:-1]                 # z_{t+1}, t = 0..H-2
+				a_buf = action[1:]               # action actually executed at z_{t+1}
+				a_pi, _ = self.model.pi(zq, task)
+				q_pi = math.two_hot_inv(self.model.Q(zq, a_pi, task, return_type='all'), self.cfg).mean(0)
+				q_buf = math.two_hot_inv(self.model.Q(zq, a_buf, task, return_type='all'), self.cfg).mean(0)
+				delta_q = (q_pi - q_buf).mean()
+				diag_info["delta_q"] = delta_q
+				diag_info["delta_q_rel"] = delta_q / (q_buf.abs().mean() + 1e-6)
+				diag_info["q_buf_mean"] = q_buf.mean()
+
 		# Prepare for update
 		self.model.train()
 
@@ -270,9 +286,12 @@ class TDMPC2(torch.nn.Module):
 		z = self.model.encode(obs[0], task)
 		zs[0] = z
 		consistency_loss = 0
+		consistency_steps = []
 		for t, (_action, _next_z) in enumerate(zip(action.unbind(0), next_z.unbind(0))):
 			z = self.model.next(z, _action, task)
-			consistency_loss = consistency_loss + F.mse_loss(z, _next_z) * self.cfg.rho**t
+			_consistency = F.mse_loss(z, _next_z)
+			consistency_steps.append(_consistency)
+			consistency_loss = consistency_loss + _consistency * self.cfg.rho**t
 			zs[t+1] = z
 
 		# Predictions
@@ -327,6 +346,9 @@ class TDMPC2(torch.nn.Module):
 		}
 		if self.cfg.episodic:
 			info.update(math.termination_statistics(torch.sigmoid(termination_pred[-1]), terminated[-1]))
+		for t, _consistency in enumerate(consistency_steps):
+			info[f"consistency_{t}"] = _consistency
+		info.update(diag_info)
 		info.update(pi_info)
 		return {k: v.detach().mean() if isinstance(v, torch.Tensor) else torch.tensor(v) \
 			for k, v in info.items()}

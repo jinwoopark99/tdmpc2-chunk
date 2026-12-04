@@ -76,6 +76,15 @@ save_video: true
 save_agent: true
 seed: 1
 
+# diagnostics (new)
+diag: true
+diag_gamma_tol: 0.05
+diag_agrad: true  # pi_agrad_k (chunk only); set false if it breaks under compile=true
+
+# chunk (new)
+chunk: false
+distill_coef: 0
+
 # convenience
 work_dir: ???
 task_title: ???

@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import os
 import datetime
 import re
@@ -6,6 +7,7 @@ import re
 import numpy as np
 import pandas as pd
 from termcolor import colored
+import torch
 
 from common import TASK_SET
 
@@ -24,6 +26,20 @@ CAT_TO_COLOR = {
 	"train": "blue",
 	"eval": "green",
 }
+
+
+def _to_json(v):
+	"""Convert a logged value (tensor / numpy / python) to a JSON-serializable value."""
+	if isinstance(v, torch.Tensor):
+		v = v.detach().cpu()
+		return v.item() if v.numel() == 1 else v.tolist()
+	if isinstance(v, np.ndarray):
+		return v.item() if v.size == 1 else v.tolist()
+	if isinstance(v, (np.floating, np.integer, np.bool_)):
+		return v.item()
+	if isinstance(v, (int, float, bool, str)) or v is None:
+		return v
+	return str(v)
 
 
 def make_dir(dir_path):
@@ -232,6 +248,9 @@ class Logger:
 			for k, v in d.items():
 				_d[category + "/" + k] = v
 			self._wandb.log(_d, step=d[xkey])
+		if category in {"train", "eval"}:
+			with open(self._log_dir / f"metrics_{category}.jsonl", "a") as f:
+				f.write(json.dumps({k: _to_json(v) for k, v in d.items()}) + "\n")
 		if category == "eval" and self._save_csv:
 			keys = ["step", "episode_reward"]
 			self._eval.append(np.array([d[keys[0]], d[keys[1]]]))
