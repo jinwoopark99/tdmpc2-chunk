@@ -14,5 +14,6 @@ docker run -itd \
     --volume="/tmp/.X11-unix:/tmp/.X11-unix:rw" \
     -v /home/$(whoami):/workspace \
     -v /dev:/dev \
+    -w /workspace \
     jinwoo/tdmpc2-chunk:1.0 \
     bash
