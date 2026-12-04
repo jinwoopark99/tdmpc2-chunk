@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Host-side launcher: runs train.py inside the tdmpc2_chunk container.
+# Launcher for train.py. On the host it runs inside the tdmpc2_chunk container (docker exec);
+# inside the container it runs directly.
 # Usage: scripts/run.sh <exp_name> <seed> [extra hydra args...]
 #   scripts/run.sh A_base      1 mpc=true  chunk=false
 #   scripts/run.sh B_noplan    1 mpc=false chunk=false
@@ -26,6 +27,13 @@ for v in WANDB_API_KEY WANDB_MODE; do
 done
 LOG_DIR="$REPO_HOST/tdmpc2/logs/$TASK/$SEED/$EXP"
 mkdir -p "$LOG_DIR"
-docker exec ${DOCKER_ENV[@]+"${DOCKER_ENV[@]}"} tdmpc2_chunk bash -lc "cd $REPO_IN_CONTAINER/tdmpc2 && python train.py \
-  task=$TASK steps=$STEPS eval_freq=$EVAL_FREQ seed=$SEED exp_name=$EXP \
-  $WANDB_ARGS save_video=false compile=$COMPILE $*" 2>&1 | tee "$LOG_DIR/stdout.log"
+TRAIN_CMD="python train.py task=$TASK steps=$STEPS eval_freq=$EVAL_FREQ seed=$SEED exp_name=$EXP \
+  $WANDB_ARGS save_video=false compile=$COMPILE $*"
+if [[ -f /.dockerenv ]] || ! command -v docker >/dev/null 2>&1; then
+  # Already inside the container: run directly from this checkout
+  echo "[run.sh] inside container: $REPO_HOST/tdmpc2"
+  (cd "$REPO_HOST/tdmpc2" && eval "$TRAIN_CMD") 2>&1 | tee "$LOG_DIR/stdout.log"
+else
+  # On the host: run inside the tdmpc2_chunk container
+  docker exec ${DOCKER_ENV[@]+"${DOCKER_ENV[@]}"} tdmpc2_chunk bash -lc "cd $REPO_IN_CONTAINER/tdmpc2 && $TRAIN_CMD" 2>&1 | tee "$LOG_DIR/stdout.log"
+fi
